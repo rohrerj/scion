@@ -73,7 +73,7 @@ func runClient(ctx context.Context, sciond, remoteStr string) (string, error) {
 	}
 
 	// Resolve a path to the destination AS and attach it to the remote address.
-	p, err := path.Choose(ctx, conn, remote.IA)
+	p, err := path.Choose(ctx, remote.IA, path.WithDaemonConnector(conn))
 	if err != nil {
 		return "", serrors.Wrap("choosing path", err)
 	}

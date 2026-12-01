@@ -128,7 +128,8 @@ func run(cfg flags, dst *snet.UDPAddr) error {
 	if err != nil {
 		return serrors.Wrap("determining local ISD-AS", err)
 	}
-	path, err := path.Choose(ctx, sdConn, dst.IA,
+	path, err := path.Choose(ctx, dst.IA,
+		path.WithDaemonConnector(sdConn),
 		path.WithInteractive(cfg.interactive),
 		path.WithRefresh(cfg.refresh),
 		path.WithSequence(cfg.sequence),
