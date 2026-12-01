@@ -58,7 +58,8 @@ func WithInsecureConnection() ConnectOption {
 	}
 }
 
-// Loads all TRCs from the provided folder.
+// Specify TRCs folder.
+// If not provided, it will search for TRCs in the folder /etc/scion/certs.
 func WithCertsDir(dir string) ConnectOption {
 	return func(o *connectOptions) {
 		o.trcDir = dir
@@ -409,7 +410,7 @@ func (c *Connector) loadTopology(ctx context.Context, localIA addr.IA,
 		a, ok := interfaces[ifID]
 		return a, ok
 	}
-	// TODO: set up the SNAP client if the local AS is served by a SNAP (separate PR).
+	// TODO: configure SNAP endpoints
 	return topo, nil
 }
 

@@ -20,9 +20,11 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/opentracing/opentracing-go"
@@ -30,12 +32,14 @@ import (
 
 	"github.com/scionproto/scion/pkg/addr"
 	"github.com/scionproto/scion/pkg/daemon"
+	"github.com/scionproto/scion/pkg/endhost"
 	"github.com/scionproto/scion/pkg/log"
 	"github.com/scionproto/scion/pkg/private/serrors"
 	"github.com/scionproto/scion/pkg/snet"
 	"github.com/scionproto/scion/private/app/feature"
 	scionflag "github.com/scionproto/scion/private/app/flag"
 	"github.com/scionproto/scion/private/env"
+	"github.com/scionproto/scion/private/topology"
 	"github.com/scionproto/scion/tools/integration"
 	"github.com/scionproto/scion/tools/integration/progress"
 )
@@ -47,15 +51,16 @@ const (
 )
 
 var (
-	envFlags   scionflag.SCIONEnvironment
-	Local      snet.UDPAddr
-	Mode       string
-	Progress   string
-	daemonAddr string
-	topoDir    string
-	Attempts   int
-	logConsole string
-	features   string
+	envFlags       scionflag.SCIONEnvironment
+	Local          snet.UDPAddr
+	Mode           string
+	Progress       string
+	daemonAddr     string
+	EndhostApiAddr string
+	topoDir        string
+	Attempts       int
+	logConsole     string
+	features       string
 )
 
 func Setup() error {
@@ -81,6 +86,9 @@ func addFlags() error {
 		&daemonAddr, "sciond", "",
 		"SCION Daemon address. If set, uses remote daemon instead of standalone daemon.",
 	)
+	flag.StringVar(&EndhostApiAddr, "endhost_api", "",
+		"SCION endhost API URL. If set, uses the endhost API instead of a daemon. "+
+			"The TRCs are loaded from -topoDir if set.")
 	flag.StringVar(
 		&topoDir, "topoDir", "",
 		"Directory containing topology files. Used for standalone daemon (default mode).",
@@ -137,6 +145,53 @@ func validateFlags() {
 	if Local.Host == nil {
 		LogFatal("Missing local address")
 	}
+}
+
+// EndhostApiConnector returns a connector to the endhost API of the local AS.
+// If -endhost_api is not set, the endhost API address is taken from the topology
+// file in -topoDir. If -topoDir is set, the TRCs of the local AS are loaded from
+// its certs directory, so that the endhost API server certificate and the path
+// segments can be verified against them.
+func EndhostApiConnector(ctx context.Context) (*endhost.Connector, error) {
+	asDir := addr.FormatAS(Local.IA.AS(), addr.WithDefaultPrefix(), addr.WithFileSeparator())
+	apiAddr := EndhostApiAddr
+	if apiAddr == "" {
+		if topoDir == "" {
+			return nil, serrors.New("either endhost API address or topology directory " +
+				"has to be specified")
+		}
+		var err error
+		apiAddr, err = endhostAPIFromTopology(filepath.Join(topoDir, asDir, "topology.json"))
+		if err != nil {
+			return nil, err
+		}
+	}
+	opts := []endhost.ConnectOption{endhost.WithLocalIA(Local.IA)}
+	if topoDir != "" {
+		opts = append(opts, endhost.WithCertsDir(filepath.Join(topoDir, asDir, "certs")))
+	}
+	connector, err := endhost.NewConnector(ctx, apiAddr, opts...)
+	if err != nil {
+		return nil, serrors.Wrap("initializing endhost API connector", err, "url", apiAddr)
+	}
+	return connector, nil
+}
+
+// endhostAPIFromTopology returns the URL of the endhost API with the smallest ID
+// in the topology file.
+func endhostAPIFromTopology(topoFile string) (string, error) {
+	loader, err := topology.NewLoader(topology.LoaderCfg{
+		File:      topoFile,
+		Validator: &topology.DefaultValidator{},
+	})
+	if err != nil {
+		return "", serrors.Wrap("creating topology loader", err, "file", topoFile)
+	}
+	apis := loader.EndhostAPI()
+	if len(apis) == 0 {
+		return "", serrors.New("no endhost API in topology", "file", topoFile)
+	}
+	return apis[slices.Min(slices.Collect(maps.Keys(apis)))].Url, nil
 }
 
 // SDConn returns a daemon connector.

@@ -22,11 +22,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -450,4 +452,23 @@ func GetSCIONDAddress(networksFile string, ia addr.IA) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("[%v]:%d", addresses[ia.String()], daemon.DefaultAPIPort), nil
+}
+
+// GetEndhostAPIAddress returns the URL of the endhost API with the smallest ID
+// in the topology of the given AS.
+func GetEndhostAPIAddress(ia addr.IA) (string, error) {
+	asString := addr.FormatAS(ia.AS(), addr.WithDefaultPrefix(), addr.WithFileSeparator())
+	topoFile := GenFile(filepath.Join(asString, "topology.json"))
+	loader, err := topology.NewLoader(topology.LoaderCfg{
+		File:      topoFile,
+		Validator: &topology.DefaultValidator{},
+	})
+	if err != nil {
+		return "", serrors.Wrap("creating topology loader", err, "file", topoFile)
+	}
+	apis := loader.EndhostAPI()
+	if len(apis) == 0 {
+		return "", serrors.New("no endhost API in topology", "file", topoFile)
+	}
+	return apis[slices.Min(slices.Collect(maps.Keys(apis)))].Url, nil
 }

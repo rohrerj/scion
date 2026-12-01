@@ -141,9 +141,6 @@ func WithNumberOfPaths(n uint32) PathReqOption {
 // WithRequiredSegVerification makes path lookups fail if the endhost API does not
 // implement the trust service and path segments therefore cannot be verified. By
 // default, unverified paths are returned in that case.
-//
-// TODO: make this the default once all ASes that support the endhost API also
-// support the trust endpoints.
 func WithRequiredSegVerification() PathReqOption {
 	return func(o *pathReqOptions) {
 		o.requireSegmentVerification = true
