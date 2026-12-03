@@ -54,6 +54,7 @@ go_library(
 go_test(
     name = "go_default_test",
     srcs = [
+        "auth_test.go",
         "export_test.go",
         "metrics_test.go",
         "path_test.go",

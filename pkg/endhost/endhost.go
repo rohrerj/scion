@@ -19,7 +19,9 @@ import (
 	"crypto"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -51,7 +53,8 @@ type connectOptions struct {
 	trustOptions   []TrustServiceOption
 }
 
-// Disables all TLS verifications. Implies allow insecure.
+// Disables all TLS verifications. Implies allow insecure, including sending
+// the token of a token provider over plain HTTP.
 func WithInsecureConnection() ConnectOption {
 	return func(o *connectOptions) {
 		o.insecure = true
@@ -83,7 +86,13 @@ func WithLocalIASelector(f func(*Underlays) addr.IA) ConnectOption {
 	}
 }
 
-// If provided, calls the token provider to retrieve jwt tokens
+// WithTokenProvider configures the provider used to obtain the bearer token
+// that is sent with every request to the endhost API. If the server rejects a
+// token with 401 Unauthorized, the provider is invalidated and the request is
+// retried once with a fresh token.
+//
+// The caller retains ownership of the provider: Connector.Close does not
+// close it. A nil provider disables authentication.
 func WithTokenProvider(provider token.Provider) ConnectOption {
 	return func(o *connectOptions) {
 		o.tokenProvider = provider
@@ -122,18 +131,61 @@ func WithClientCert(certs []*x509.Certificate, privKey crypto.PrivateKey) Connec
 type authTransport struct {
 	tokenProvider token.Provider
 	base          http.RoundTripper
+	// allowCleartext permits sending the token over plain HTTP to
+	// non-loopback addresses (WithInsecureConnection).
+	allowCleartext bool
 }
 
 func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	req = req.Clone(req.Context())
-	if t.tokenProvider != nil {
-		token, err := t.tokenProvider.Token(req.Context())
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
+	if t.tokenProvider == nil {
+		return t.base.RoundTrip(req)
 	}
-	return t.base.RoundTrip(req)
+	if !t.allowCleartext && !token.ConfidentialURL(req.URL) {
+		return nil, serrors.New("refusing to send endhost API token over an insecure "+
+			"connection; use https or WithInsecureConnection", "url", req.URL.Redacted())
+	}
+	tok, err := t.tokenProvider.Token(req.Context())
+	if err != nil {
+		return nil, serrors.Wrap("obtaining endhost API token", err)
+	}
+	resp, err := t.base.RoundTrip(withBearer(req, tok))
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		return resp, err
+	}
+
+	// The token was rejected. Invalidate it and retry once with a fresh token,
+	// provided the request body can be replayed.
+	hasBody := req.Body != nil && req.Body != http.NoBody
+	if hasBody && req.GetBody == nil {
+		return resp, nil
+	}
+	if err := t.tokenProvider.Invalidate(); err != nil {
+		log.Debug("Invalidating endhost API token failed", "err", err)
+		return resp, nil
+	}
+	newTok, err := t.tokenProvider.Token(req.Context())
+	if err != nil || newTok == tok {
+		// No better token available; report the original 401.
+		return resp, nil
+	}
+	retry := withBearer(req, newTok)
+	if hasBody {
+		body, err := req.GetBody()
+		if err != nil {
+			return resp, nil
+		}
+		retry.Body = body
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	return t.base.RoundTrip(retry)
+}
+
+// withBearer returns a clone of req with the Authorization header set.
+func withBearer(req *http.Request, tok string) *http.Request {
+	req = req.Clone(req.Context())
+	req.Header.Set("Authorization", "Bearer "+tok)
+	return req
 }
 
 func (c *Connector) setupWebPKI(ctx context.Context, clientCerts []tls.Certificate, dialContext func(ctx context.Context, network string, addr string) (net.Conn, error),
@@ -236,6 +288,50 @@ func (c *Connector) setupSCIONPKI(ctx context.Context, clientCerts []tls.Certifi
 	return nil
 }
 
+// EnvAPI is the environment variable consulted by NewConnectorFromEnv for the
+// endhost API URL.
+const EnvAPI = "SCION_ENDHOST_API"
+
+// NewConnectorFromEnv creates a Connector configured from the environment.
+// The endhost API URL is read from SCION_ENDHOST_API. Unless opts contain
+// WithTokenProvider, the token provider is discovered with token.Default
+// (see package token for the consulted variables); if none is configured,
+// requests are sent without authentication. A token provider created by this
+// function is owned by the Connector and closed by Connector.Close.
+//
+// Explicitly passed opts take precedence over values from the environment.
+func NewConnectorFromEnv(ctx context.Context, opts ...ConnectOption) (*Connector, error) {
+	api := os.Getenv(EnvAPI)
+	if api == "" {
+		return nil, serrors.New("environment variable not set", "var", EnvAPI)
+	}
+	explicit := &connectOptions{}
+	for _, opt := range opts {
+		opt(explicit)
+	}
+	var owned token.Provider
+	if explicit.tokenProvider == nil {
+		tp, err := token.Default()
+		switch {
+		case errors.Is(err, token.ErrNotConfigured):
+		case err != nil:
+			return nil, serrors.Wrap("loading endhost API token provider", err)
+		default:
+			owned = tp
+			opts = append([]ConnectOption{WithTokenProvider(tp)}, opts...)
+		}
+	}
+	c, err := NewConnector(ctx, api, opts...)
+	if err != nil {
+		if owned != nil {
+			_ = owned.Close()
+		}
+		return nil, err
+	}
+	c.ownedTokenProvider = owned
+	return c, nil
+}
+
 // NewConnector initializes the endhost API connector using the provided api URL.
 // Connecting to an endhost API server that uses the SCION PKI for its server certificate is only possible
 // if the necessary TRC is already available locally.
@@ -290,7 +386,8 @@ func NewConnector(ctx context.Context, api string, opts ...ConnectOption) (*Conn
 		// accept any TLS certificate or non-tls connection
 		c.httpClient = &http.Client{
 			Transport: &authTransport{
-				tokenProvider: c.tokenProvider,
+				tokenProvider:  c.tokenProvider,
+				allowCleartext: true,
 				base: &http.Transport{
 					TLSClientConfig: &tls.Config{
 						InsecureSkipVerify: true,
@@ -339,6 +436,9 @@ type Connector struct {
 	TrustService    *TrustService
 	DRKeyService    *DRKeyService
 	tokenProvider   token.Provider
+	// ownedTokenProvider is closed by Close. It is only set if the Connector
+	// created the token provider itself (see NewConnectorFromEnv).
+	ownedTokenProvider token.Provider
 	// localMTU is the AS-internal MTU of the local AS, 0 if unknown.
 	localMTU uint16
 }
@@ -422,6 +522,11 @@ func (c *Connector) Close() error {
 	if c.trustDB != nil {
 		err2 := c.trustDB.Close()
 		if err2 != nil {
+			err = serrors.Join(err2, err)
+		}
+	}
+	if c.ownedTokenProvider != nil {
+		if err2 := c.ownedTokenProvider.Close(); err2 != nil {
 			err = serrors.Join(err2, err)
 		}
 	}

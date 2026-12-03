@@ -27,6 +27,7 @@ import (
 
 	"github.com/scionproto/scion/pkg/addr"
 	"github.com/scionproto/scion/pkg/daemon"
+	"github.com/scionproto/scion/pkg/endhost/token"
 	"github.com/scionproto/scion/pkg/private/serrors"
 	"github.com/scionproto/scion/private/app/env"
 )
@@ -37,6 +38,10 @@ const (
 	defaultEnvironmentFile = "/etc/scion/environment.json"
 
 	defaultConfigDirLinux = "/etc/scion"
+
+	// endhostAPIEnv must be kept in sync with endhost.EnvAPI. It is not
+	// imported to avoid depending on the endhost package here.
+	endhostAPIEnv = "SCION_ENDHOST_API"
 )
 
 type stringVal string
@@ -93,6 +98,8 @@ type SCIONEnvironment struct {
 	filepath      string
 	endhostApi    *pflag.Flag
 	endhostEnv    *string
+	tokenFile     string
+	tokenFileFlag *pflag.Flag
 
 	mtx sync.Mutex
 }
@@ -119,8 +126,15 @@ If both --sciond and --config-dir are set, --sciond takes priority.`,
 	endhostApi := ""
 	e.endhostApi = flagSet.VarPF((*stringVal)(&endhostApi),
 		"endhost", "",
-		`Connect to the endhost API at the specified endpoint 
-		([scheme]://[host]:[port]/[PathPrefix])`)
+		`Connect to the endhost API at the specified endpoint
+([scheme]://[host]:[port]/[PathPrefix]). Takes priority over --sciond.
+Can also be set with `+endhostAPIEnv+`.`)
+	e.tokenFileFlag = flagSet.VarPF((*stringVal)(&e.tokenFile),
+		"endhost-token-file", "",
+		`File containing the bearer token for the endhost API. The file is re-read
+when the token expires or is rejected by the server. If not set, the token is taken from
+`+token.EnvToken+`, `+token.EnvTokenFile+` or `+token.EnvTokenURL+`
+(in this order).`)
 
 	configDirHelp := `Directory containing topology.json and certs/ for standalone mode.
 If both --sciond and --config-dir are set, --sciond takes priority.
@@ -137,7 +151,7 @@ If both --sciond and --config-dir are set, --sciond takes priority.
 }
 
 // Validate checks that the flags are consistent.
-// Returns an error if neither --sciond nor --config-dir is set and there's no default
+// Returns an error if neither --endhost nor --sciond nor --config-dir is set and there's no default
 // (i.e., on non-Linux platforms where --config-dir has no default).
 func (e *SCIONEnvironment) Validate() error {
 	e.mtx.Lock()
@@ -215,7 +229,7 @@ func (e *SCIONEnvironment) loadFile() error {
 // before accessing the values, otherwise the environment variables are not
 // respected.
 func (e *SCIONEnvironment) loadEnv() error {
-	if d, ok := os.LookupEnv("SCION_ENDHOST_API"); ok {
+	if d, ok := os.LookupEnv(endhostAPIEnv); ok && d != "" {
 		e.endhostEnv = &d
 	}
 	if d, ok := os.LookupEnv("SCION_DAEMON"); ok {
@@ -264,6 +278,12 @@ func (e *SCIONEnvironment) Daemon() string {
 	return ""
 }
 
+// EndhostApi returns the endhost API URL if configured. The value is loaded
+// from one of the following sources with precedence:
+//  1. Command line flag (--endhost)
+//  2. Environment variable (SCION_ENDHOST_API)
+//
+// If none are set, returns empty string.
 func (e *SCIONEnvironment) EndhostApi() string {
 	e.mtx.Lock()
 	defer e.mtx.Unlock()
@@ -276,6 +296,27 @@ func (e *SCIONEnvironment) EndhostApi() string {
 		return *e.endhostEnv
 	}
 	return ""
+}
+
+// EndhostTokenProvider returns the token provider for the endhost API. The
+// provider is determined with the following precedence:
+//  1. Command line flag (--endhost-token-file)
+//  2. token.Default, i.e., the SCION_ENDHOST_API_TOKEN* environment variables.
+//
+// If no token is configured, (nil, nil) is returned. The caller owns the
+// returned provider and must close it.
+func (e *SCIONEnvironment) EndhostTokenProvider() (token.Provider, error) {
+	e.mtx.Lock()
+	defer e.mtx.Unlock()
+
+	if e.tokenFileFlag != nil && e.tokenFileFlag.Changed {
+		return token.FromFile(e.tokenFile), nil
+	}
+	tp, err := token.Default()
+	if errors.Is(err, token.ErrNotConfigured) {
+		return nil, nil
+	}
+	return tp, err
 }
 
 // Local returns the loca IP to listen on. The value is loaded from one of the
