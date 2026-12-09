@@ -388,6 +388,12 @@ func realMain(ctx context.Context) error {
 	connectIntra.Handle(cpconnect.NewTrustMaterialServiceHandler(cstrustconnect.MaterialServer{
 		MaterialServer: trustServer,
 	}))
+	endhostTrustServer := &cstrustconnect.EndhostServer{
+		Provider: provider,
+		IA:       topo.IA(),
+		Requests: libmetrics.NewPromCounter(cstrustmetrics.Handler.EndhostRequests),
+	}
+	connectEndhost.Handle(endhostconnect.NewTrustServiceHandler(endhostTrustServer))
 
 	// Handle beaconing.
 	segmentCreationServer := &beaconinggrpc.SegmentCreationServer{
@@ -780,6 +786,9 @@ func realMain(ctx context.Context) error {
 			Server: drkeyService,
 		}))
 		connectIntra.Handle(cpconnect.NewDRKeyIntraServiceHandler(drkeyconnect.Server{
+			Server: drkeyService,
+		}))
+		connectEndhost.Handle(endhostconnect.NewDRKeyServiceHandler(drkeyconnect.EndhostDRKeyServer{
 			Server: drkeyService,
 		}))
 		log.Info("DRKey is enabled")
