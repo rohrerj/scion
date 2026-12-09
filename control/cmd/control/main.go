@@ -20,6 +20,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	_ "net/http/pprof"
@@ -67,8 +68,10 @@ import (
 	"github.com/scionproto/scion/pkg/addr"
 	libconnect "github.com/scionproto/scion/pkg/connect"
 	"github.com/scionproto/scion/pkg/connect/happy"
+	"github.com/scionproto/scion/pkg/endhost"
 	"github.com/scionproto/scion/pkg/experimental/hiddenpath"
 	libgrpc "github.com/scionproto/scion/pkg/grpc"
+	"github.com/scionproto/scion/pkg/jwt"
 	"github.com/scionproto/scion/pkg/log"
 	libmetrics "github.com/scionproto/scion/pkg/metrics"
 	"github.com/scionproto/scion/pkg/private/prom"
@@ -125,6 +128,8 @@ import (
 
 var (
 	globalCfg config.Config
+	// endhost API server version in the format <vendor>-<major>.<minor>.<patch>
+	endhostApiServerVersion = fmt.Sprintf("%s-%d.%d.%d", "scionproto", 1, 0, 0)
 )
 
 func main() {
@@ -851,8 +856,40 @@ func realMain(ctx context.Context) error {
 		).GetCertificate,
 	}
 	endhostApiHandler := libconnect.AttachPeer(connectEndhost)
+	if globalCfg.EndhostApi.JwtVerifierKeyFile != "" {
+		// the endhost API server is configured to require JWT tokens
+		jwtVerifier, err := jwt.VerifierFromFile(globalCfg.EndhostApi.JwtVerifierKeyFile)
+		if err != nil {
+			return err
+		}
+		verifyToken := func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				authHeader := r.Header.Get("Authorization")
+
+				if !strings.HasPrefix(authHeader, "Bearer ") {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+				tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
+				_, err = jwtVerifier.VerifyToken(tokenStr)
+				if err != nil {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+				next.ServeHTTP(w, r)
+			})
+		}
+		endhostApiHandler = verifyToken(endhostApiHandler)
+	}
+	versionHeader := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Endhost-API-Version", endhost.EndhostAPIVersion)
+			w.Header().Set("Endhost-API-Server-Version", endhostApiServerVersion)
+			next.ServeHTTP(w, r)
+		})
+	}
 	endhostServer := http.Server{
-		Handler:   endhostApiHandler,
+		Handler:   versionHeader(endhostApiHandler),
 		TLSConfig: endhostTLSConfig,
 	}
 	endhost_api, found := topo.EndhostAPI()[globalCfg.General.ID]
