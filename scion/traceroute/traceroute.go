@@ -65,6 +65,10 @@ type Config struct {
 	PayloadSize uint
 	Timeout     time.Duration
 	EPIC        bool
+	// Reservation, if set, is the Hummingbird reservation path used to send
+	// the probes instead of the plain SCION path of PathEntry. It must have
+	// been built from PathEntry, so that its hop fields match one-to-one.
+	Reservation *path.Reservation
 
 	// ProbesPerHop indicates how many probes should be done per hop.
 	ProbesPerHop int
@@ -90,6 +94,7 @@ type tracerouter struct {
 	path    snet.Path
 	nextHop *net.UDPAddr
 	epic    bool
+	resv    *path.Reservation
 	id      uint16
 	index   int
 
@@ -100,6 +105,9 @@ type tracerouter struct {
 func Run(ctx context.Context, cfg Config) (Stats, error) {
 	if _, isEmpty := cfg.PathEntry.Dataplane().(path.Empty); isEmpty {
 		return Stats{}, serrors.New("empty path is not allowed for traceroute")
+	}
+	if cfg.Reservation != nil && cfg.EPIC {
+		return Stats{}, serrors.New("EPIC and Hummingbird cannot be combined for traceroute")
 	}
 	replies := make(chan reply, 10)
 	sn := &snet.SCIONNetwork{
@@ -134,6 +142,7 @@ func Run(ctx context.Context, cfg Config) (Stats, error) {
 		path:          cfg.PathEntry,
 		nextHop:       cfg.NextHop,
 		epic:          cfg.EPIC,
+		resv:          cfg.Reservation,
 	}
 	return t.Traceroute(ctx)
 }
@@ -201,36 +210,11 @@ func (t *tracerouter) Traceroute(ctx context.Context) (Stats, error) {
 }
 
 func (t *tracerouter) probeHop(ctx context.Context, hfIdx uint8, egress bool) (Update, error) {
-	var decoded scion.Decoded
-	if err := decoded.DecodeFromBytes(t.path.Dataplane().(path.SCION).Raw); err != nil {
-		return Update{}, serrors.Wrap("decoding path", err)
-	}
-
-	hf := &decoded.HopFields[hfIdx]
-	if egress {
-		hf.EgressRouterAlert = true
-	} else {
-		hf.IngressRouterAlert = true
-	}
-
-	scionAlertPath, err := path.NewSCIONFromDecoded(decoded)
+	alertPath, cleanup, err := t.alertPath(hfIdx, egress)
 	if err != nil {
-		return Update{}, serrors.Wrap("setting alert flag", err)
+		return Update{}, err
 	}
-
-	var alertPath snet.DataplanePath
-	if t.epic {
-		epicAlertPath, err := path.NewEPICDataplanePath(
-			scionAlertPath,
-			t.path.Metadata().EpicAuths,
-		)
-		if err != nil {
-			return Update{}, err
-		}
-		alertPath = epicAlertPath
-	} else {
-		alertPath = scionAlertPath
-	}
+	defer cleanup()
 
 	u := Update{
 		Index: t.index,
@@ -246,6 +230,67 @@ func (t *tracerouter) probeHop(ctx context.Context, hfIdx uint8, egress bool) (U
 			Payload:     snet.SCMPTracerouteRequest{Identifier: t.id},
 		},
 	}
+	return t.sendProbes(ctx, pkt, u)
+}
+
+// alertPath returns the dataplane path with the router alert flag set on hop
+// field hfIdx. The returned cleanup function must be called once the probes
+// for this hop have been sent.
+func (t *tracerouter) alertPath(
+	hfIdx uint8,
+	egress bool,
+) (snet.DataplanePath, func(), error) {
+	if t.resv != nil {
+		// The Hummingbird reservation has exactly one (flyover) hop field per
+		// SCION hop field, so the SCION hop field index addresses it directly.
+		// The router alert flags are not covered by the (flyover) MACs, hence
+		// the reservation can be modified in place and restored afterwards.
+		if int(hfIdx) >= len(t.resv.Dec.HopFields) {
+			return nil, nil, serrors.New("hop field index out of range for reservation",
+				"index", hfIdx, "hop_fields", len(t.resv.Dec.HopFields))
+		}
+		hf := &t.resv.Dec.HopFields[hfIdx].HopField
+		if egress {
+			hf.EgressRouterAlert = true
+		} else {
+			hf.IngressRouterAlert = true
+		}
+		return t.resv, func() {
+			hf.EgressRouterAlert = false
+			hf.IngressRouterAlert = false
+		}, nil
+	}
+
+	var decoded scion.Decoded
+	if err := decoded.DecodeFromBytes(t.path.Dataplane().(path.SCION).Raw); err != nil {
+		return nil, nil, serrors.Wrap("decoding path", err)
+	}
+
+	hf := &decoded.HopFields[hfIdx]
+	if egress {
+		hf.EgressRouterAlert = true
+	} else {
+		hf.IngressRouterAlert = true
+	}
+
+	scionAlertPath, err := path.NewSCIONFromDecoded(decoded)
+	if err != nil {
+		return nil, nil, serrors.Wrap("setting alert flag", err)
+	}
+	if !t.epic {
+		return scionAlertPath, func() {}, nil
+	}
+	epicAlertPath, err := path.NewEPICDataplanePath(
+		scionAlertPath,
+		t.path.Metadata().EpicAuths,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	return epicAlertPath, func() {}, nil
+}
+
+func (t *tracerouter) sendProbes(ctx context.Context, pkt *snet.Packet, u Update) (Update, error) {
 	for i := 0; i < t.probesPerHop; i++ {
 		sendTs := time.Now()
 		t.stats.Sent++

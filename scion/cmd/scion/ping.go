@@ -87,6 +87,7 @@ func newPing(pather CommandPather) *cobra.Command {
 		timeout     time.Duration
 		tracer      string
 		epic        bool
+		hummingbird bool
 		format      string
 	}
 
@@ -199,6 +200,17 @@ On other errors, ping will exit with code 2.
 				default:
 					return serrors.New("unsupported path type")
 				}
+			}
+
+			if flags.hummingbird {
+				if flags.epic {
+					return serrors.New("--hummingbird and --epic cannot be combined")
+				}
+				resPath, err := hummingbirdReservation(traceCtx, path, sd, topo)
+				if err != nil {
+					return err
+				}
+				dPath = resPath
 			}
 
 			// Resolve local IP based on underlay next hop
@@ -371,6 +383,7 @@ SCMP echo header and payload are equal to the MTU of the path. This flag overrid
 	cmd.Flags().StringVar(&flags.logLevel, "log.level", "", app.LogLevelUsage)
 	cmd.Flags().StringVar(&flags.tracer, "tracing.agent", "", "Tracing agent address")
 	cmd.Flags().BoolVar(&flags.epic, "epic", false, "Enable EPIC for path probing.")
+	cmd.Flags().BoolVar(&flags.hummingbird, "hummingbird", false, hummingbirdUsage)
 	cmd.Flags().StringVar(&flags.format, "format", "human",
 		"Specify the output format (human|json|yaml)")
 	return cmd

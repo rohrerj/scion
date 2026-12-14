@@ -84,7 +84,10 @@ func NewAutoConnector(ctx context.Context, opts ...AutoConnectorOption) (Connect
 			return nil, serrors.Wrap("loading topology from file", err,
 				"topology_file", topoFile)
 		}
-		return NewStandaloneConnector(ctx, localASInfo, WithCertsDir(certsDir))
+		return NewStandaloneConnector(ctx, localASInfo,
+			WithCertsDir(certsDir),
+			WithDisabledSegVerification(), // TEMP: local test without trust material
+		)
 	}
 
 	// TODO(emairoll): Include bootstrapping functionality

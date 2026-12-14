@@ -34,6 +34,7 @@ import (
 	"github.com/scionproto/scion/pkg/private/serrors"
 	"github.com/scionproto/scion/pkg/snet"
 	"github.com/scionproto/scion/pkg/snet/addrutil"
+	snetpath "github.com/scionproto/scion/pkg/snet/path"
 	"github.com/scionproto/scion/private/app"
 	"github.com/scionproto/scion/private/app/flag"
 	"github.com/scionproto/scion/private/app/path"
@@ -68,6 +69,7 @@ func newTraceroute(pather CommandPather) *cobra.Command {
 		timeout     time.Duration
 		tracer      string
 		epic        bool
+		hummingbird bool
 		format      string
 	}
 
@@ -148,6 +150,16 @@ On other errors, traceroute will exit with code 2.
 			if err != nil {
 				return err
 			}
+			var resPath *snetpath.Reservation
+			if flags.hummingbird {
+				if flags.epic {
+					return serrors.New("--hummingbird and --epic cannot be combined")
+				}
+				if resPath, err = hummingbirdReservation(traceCtx, path, sd, topo); err != nil {
+					return err
+				}
+			}
+
 			nextHop := path.UnderlayNextHop()
 			if nextHop == nil {
 				nextHop = &net.UDPAddr{
@@ -209,7 +221,8 @@ On other errors, traceroute will exit with code 2.
 					printf("%d %s %s\n", u.Index, fmtRemote(u.Remote, u.Interface),
 						fmtRTTs(u.RTTs, flags.timeout))
 				},
-				EPIC: flags.epic,
+				EPIC:        flags.epic,
+				Reservation: resPath,
 			}
 			stats, err = traceroute.Run(ctx, cfg)
 			if err != nil {
@@ -248,6 +261,7 @@ On other errors, traceroute will exit with code 2.
 	cmd.Flags().StringVar(&flags.logLevel, "log.level", "", app.LogLevelUsage)
 	cmd.Flags().StringVar(&flags.tracer, "tracing.agent", "", "Tracing agent address")
 	cmd.Flags().BoolVar(&flags.epic, "epic", false, "Enable EPIC.")
+	cmd.Flags().BoolVar(&flags.hummingbird, "hummingbird", false, hummingbirdUsage)
 	cmd.Flags().StringVar(&flags.format, "format", "human",
 		"Specify the output format (human|json|yaml)")
 	return cmd
