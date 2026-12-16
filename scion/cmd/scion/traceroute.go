@@ -69,7 +69,7 @@ func newTraceroute(pather CommandPather) *cobra.Command {
 		timeout     time.Duration
 		tracer      string
 		epic        bool
-		hummingbird bool
+		hummingbird hummingbirdFlag
 		format      string
 	}
 
@@ -151,11 +151,11 @@ On other errors, traceroute will exit with code 2.
 				return err
 			}
 			var resPath *snetpath.Reservation
-			if flags.hummingbird {
+			if flags.hummingbird.enabled {
 				if flags.epic {
 					return serrors.New("--hummingbird and --epic cannot be combined")
 				}
-				if resPath, err = hummingbirdReservation(traceCtx, path, sd, topo); err != nil {
+				if resPath, err = hummingbirdReservation(traceCtx, path, sd, topo, &flags.hummingbird); err != nil {
 					return err
 				}
 			}
@@ -261,7 +261,7 @@ On other errors, traceroute will exit with code 2.
 	cmd.Flags().StringVar(&flags.logLevel, "log.level", "", app.LogLevelUsage)
 	cmd.Flags().StringVar(&flags.tracer, "tracing.agent", "", "Tracing agent address")
 	cmd.Flags().BoolVar(&flags.epic, "epic", false, "Enable EPIC.")
-	cmd.Flags().BoolVar(&flags.hummingbird, "hummingbird", false, hummingbirdUsage)
+	registerHummingbirdFlag(cmd.Flags(), &flags.hummingbird)
 	cmd.Flags().StringVar(&flags.format, "format", "human",
 		"Specify the output format (human|json|yaml)")
 	return cmd
